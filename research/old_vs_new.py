@@ -139,15 +139,18 @@ def plan_trade(book, r, plan, execution):
           "stop": stop, "outcome": outcome, "reserve_until": idx[xj]}
 
 
-def run_portfolio(book, sig, score_col, plan, execution, sizing, cal):
+def run_portfolio(book, sig, score_col, plan, execution, sizing, cal, max_per_etf=None):
   by_day = {d: g for d, g in sig.groupby("Entry_Date")}
   cash, equity_prev = 1.0, 1.0
-  scheduled, open_pos, slots = [], [], []  # slots: (ticker, reserve_until)
+  scheduled, open_pos, slots = [], [], []  # slots: (ticker, reserve_until, sub_etf)
   eq, expo, trades = [], [], []
   for day in cal:
     # 1. decisions for today's open
     slots = [s for s in slots if s[1] >= day]
     held = {s[0] for s in slots}
+    etf_cnt = {}
+    for s in slots:
+      etf_cnt[s[2]] = etf_cnt.get(s[2], 0) + 1
     free = MAX_POS - len(slots)
     if free > 0 and day in by_day:
       g = by_day[day].sort_values([score_col, "Ticker"], ascending=[False, True])
@@ -157,11 +160,14 @@ def run_portfolio(book, sig, score_col, plan, execution, sizing, cal):
           break
         if r.Ticker in held:
           continue
+        if max_per_etf is not None and etf_cnt.get(r.Sub_ETF, 0) >= max_per_etf:
+          continue
         tp = plan_trade(book, r, plan, execution)
         if tp is None:
           continue
-        slots.append((r.Ticker, tp["reserve_until"]))
+        slots.append((r.Ticker, tp["reserve_until"], r.Sub_ETF))
         held.add(r.Ticker)
+        etf_cnt[r.Sub_ETF] = etf_cnt.get(r.Sub_ETF, 0) + 1
         n_new += 1
         if "entry_day" in tp:
           scheduled.append({**tp, "ticker": r.Ticker, "score": r[score_col],

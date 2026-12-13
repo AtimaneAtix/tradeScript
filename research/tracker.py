@@ -79,7 +79,9 @@ def load_candidate_files():
 
 
 def simulate(bars, entry_idx, stop, target, exit_date):
-  """Walk bars from entry_idx. Returns (exit_idx, fill_price, outcome)."""
+  """Walk bars from entry_idx. Returns (exit_idx, fill_price, outcome, entry)."""
+  if pd.notna(stop) and bars["Open"].iloc[entry_idx] <= stop:
+    return None  # gapped below stop before entry -> no trade
   entry = bars["Open"].iloc[entry_idx] * (1 + SLIPPAGE)
   last_idx = bars.index.searchsorted(exit_date, side="right") - 1
   if last_idx < entry_idx:

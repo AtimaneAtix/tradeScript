@@ -56,14 +56,18 @@ def prepare(px):
     else:
       print(f"[!] price mismatch {r.Ticker} {r.Scan_Date.date()} -> skipped")
       continue
-    d = B.indicators(b.iloc[: sig_i + 1])
+    d = B.indicators(b.iloc[: sig_i + 1], v411_tech=False)
     atr, close = d.atr.iloc[-1], d.Close.iloc[-1]
     mom = (b.Close.iloc[sig_i - 21] / b.Close.iloc[sig_i - 126] - 1) * 100
-    p1n = tier(r.RSI_14, 38.75, 43.10, (12, 8, 4)) + tier(mom, 11.81, 22.96, (12, 8, 4))
-    p2n = tier(r["SubETF_10D_%"], -4.12, -1.20, (11, 7, 3)) + (
-        11 if r.Trigger_Status == "Knife_Wait" else 3)
-    has_p3 = pd.notna(r.get("P3_Fund_24")) and pd.notna(r.get("Analyst_Mod"))
-    new_score = (min(70, max(0, p1n + p2n + r.P3_Fund_24 + r.Analyst_Mod))
+    p1n = tier(r.RSI_14, 38.75, 43.10, (16, 11, 6)) + tier(mom, 11.81, 22.96, (16, 11, 6))
+    p2n = tier(r["SubETF_10D_%"], -4.12, -1.20, (15, 10, 5)) + (
+        15 if r.Trigger_Status == "Knife_Wait" else 5)
+    tu = r.get("Target_Upside_%", np.nan)
+    p3n = (r["P3_Fund_8"] if pd.notna(r.get("P3_Fund_8")) else
+           (8 if pd.notna(tu) and tu >= 20.0 else (5 if pd.notna(tu) and tu >= 12.0 else
+            (2 if pd.notna(tu) else np.nan))))
+    has_p3 = pd.notna(p3n) and pd.notna(r.get("Analyst_Mod"))
+    new_score = (min(70, max(0, p1n + p2n + p3n + r.Analyst_Mod))
                  if has_p3 else np.nan)
     rows.append({**r.to_dict(), "sig_i": sig_i, "ATR_calc": atr, "SigClose": close,
                  "Mom_6M": round(mom, 1), "Old_Score": r.Setup_Score_70,

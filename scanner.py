@@ -1,3 +1,4 @@
+import datetime as dt
 import io
 import os
 import re
@@ -44,12 +45,14 @@ ICB_TO_GICS_SECTOR = {
     "Utilities": "Utilities",
 }
 
-SCANNER_VERSION = "v4.10"
+SCANNER_VERSION = "v4.11"
 
-# Trade plan (v4.8, research/trade_plan.py ile 2016-2026 geriye dönük test edildi)
-STOP_ATR_MULT = 2.5  # Hard stop = sinyal kapanışı - 2.5 x ATR14 (eski: 1.5)
-EXIT_BDAYS_BEFORE_ER = 3  # T-3 çıkış; T-2 için 2 yapın (en yakın izin verilen)
-EPS_CUT_MIN_PCT = 1.0  # v4.10: 0q EPS tahmini 30 günde en az %1 düşerse "kesinti" sayılır
+# Trade plan & risk rules (v4.8-v4.11, backtested 2016-2026 in research/)
+STOP_ATR_MULT = 2.5  # Hard stop = sinyal kapanışı - 2.5 x ATR14
+EXIT_BDAYS_BEFORE_ER = 2  # Gerçek NYSE işlem günü bazında T-2 çıkış (eski: T-3 hafta içi)
+POS_MAX_PCT = 25.0  # Tek pozisyon üst sınırı: hesabın en fazla %25'i (backtest POS_CAP ile uyumlu)
+MIN_PULLBACK_ATR = 2.0  # 20G zirveden geri çekilme en az 2.0 x ATR14 olmalı
+EPS_CUT_MIN_PCT = 1.0  # Eşleşen çeyrek EPS tahmini 30 günde en az %1 düşerse "kesinti" sayılır
 # Sabit kâr hedefi yok: pozisyon stop olmazsa Exit_Date kapanışına kadar tutulur.
 BELLWETHERS = ["MSFT", "AAPL", "NVDA", "GOOGL", "AMZN", "META", "TSLA"]
 CACHE_FILE = "universe_cache.csv"
@@ -231,17 +234,35 @@ def get_us_universe():
       print(f"      [!] Önbellek okuma hatası: {e}")
 
   # Katman 3: İsteğe bağlı custom_tickers.txt varsa ekle
+  # Desteklenen satır biçimleri: TICKER | TICKER,SUB_ETF | TICKER,SECTOR,SUB_INDUSTRY
   if os.path.exists(CUSTOM_TICKERS_FILE):
     try:
       with open(CUSTOM_TICKERS_FILE, "r", encoding="utf-8") as f:
         for line in f:
-          sym = line.strip().upper().replace(".", "-")
-          if sym and sym not in meta and sym.replace("-", "").isalpha():
-            meta[sym] = {
-                "Sector": "Information Technology",
-                "Sub_Industry": "Custom",
-                "Sub_ETF": "SPY",
-            }
+          raw = line.split("#", 1)[0].strip()
+          if not raw:
+            continue
+          parts = [p.strip() for p in raw.split(",")]
+          sym = parts[0].upper().replace(".", "-")
+          if not sym or sym in meta or not sym.replace("-", "").isalpha():
+            continue
+          if len(parts) >= 3 and parts[1]:
+            sec = parts[1]
+            sub = parts[2] or "Custom"
+            sub_etf = map_subsector_etf(sec, sub)
+          elif len(parts) == 2 and parts[1]:
+            sec = "Custom"
+            sub = "Custom"
+            sub_etf = parts[1].upper()
+          else:
+            sec = "Custom"
+            sub = "Custom"
+            sub_etf = "SPY"
+          meta[sym] = {
+              "Sector": sec,
+              "Sub_Industry": sub,
+              "Sub_ETF": sub_etf,
+          }
     except Exception:
       pass
 
@@ -276,6 +297,102 @@ def get_market_regime(data):
     return "UNKNOWN (SPY/VIX data unavailable)", float("nan")
 
 
+_NYSE_HOLIDAY_CACHE = {}
+
+
+def _easter_sunday(year):
+  """Anonim Gregoryen algoritması ile Paskalya Pazarı (Good Friday hesabı için)."""
+  a = year % 19
+  b, c = divmod(year, 100)
+  d, e = divmod(b, 4)
+  f = (b + 8) // 25
+  g = (b - f + 1) // 3
+  h = (19 * a + b - d - g + 15) % 30
+  i, k = divmod(c, 4)
+  l = (32 + 2 * e + 2 * i - h - k) % 7
+  m = (a + 11 * h + 22 * l) // 451
+  month, day = divmod(h + l - 7 * m + 114, 31)
+  return dt.date(year, month, day + 1)
+
+
+def _observed_holiday(d):
+  if d.weekday() == 5:
+    return d - dt.timedelta(days=1)
+  if d.weekday() == 6:
+    return d + dt.timedelta(days=1)
+  return d
+
+
+def _nth_weekday(year, month, weekday, n):
+  first = dt.date(year, month, 1)
+  offset = (weekday - first.weekday()) % 7
+  return first + dt.timedelta(days=offset + 7 * (n - 1))
+
+
+def _last_weekday(year, month, weekday):
+  nxt = dt.date(year + 1, 1, 1) if month == 12 else dt.date(year, month + 1, 1)
+  last = nxt - dt.timedelta(days=1)
+  return last - dt.timedelta(days=(last.weekday() - weekday) % 7)
+
+
+def get_nyse_holidays(year):
+  """Yıla ait resmi NYSE tatillerini döndürür (ek kütüphane gerektirmez, SPY ile %100 uyumlu)."""
+  if year in _NYSE_HOLIDAY_CACHE:
+    return _NYSE_HOLIDAY_CACHE[year]
+  hols = set()
+  # Yılbaşı: Cumartesiye denk gelirse önceki Cuma (31 Aralık) NYSE açık kalır (NYSE Rule 7.2)
+  nyd = dt.date(year, 1, 1)
+  if nyd.weekday() == 6:
+    hols.add(dt.date(year, 1, 2))
+  elif nyd.weekday() < 5:
+    hols.add(nyd)
+  hols.add(_nth_weekday(year, 1, 0, 3))  # MLK Jr. Day
+  hols.add(_nth_weekday(year, 2, 0, 3))  # Presidents' Day
+  hols.add(_easter_sunday(year) - dt.timedelta(days=2))  # Good Friday
+  hols.add(_last_weekday(year, 5, 0))  # Memorial Day
+  if year >= 2022:
+    hols.add(_observed_holiday(dt.date(year, 6, 19)))  # Juneteenth
+  hols.add(_observed_holiday(dt.date(year, 7, 4)))  # Independence Day
+  hols.add(_nth_weekday(year, 9, 0, 1))  # Labor Day
+  hols.add(_nth_weekday(year, 11, 3, 4))  # Thanksgiving Day
+  hols.add(_observed_holiday(dt.date(year, 12, 25)))  # Christmas Day
+  if year == 2018:
+    hols.add(dt.date(2018, 12, 5))
+  elif year == 2025:
+    hols.add(dt.date(2025, 1, 9))
+  _NYSE_HOLIDAY_CACHE[year] = hols
+  return hols
+
+
+def nyse_trading_days(start_ts, end_ts):
+  """[start_ts, end_ts] kapalı aralığındaki gerçek NYSE işlem günlerini döndürür."""
+  s_ts = pd.Timestamp(start_ts).normalize()
+  e_ts = pd.Timestamp(end_ts).normalize()
+  if e_ts < s_ts:
+    return pd.DatetimeIndex([])
+  hols = set()
+  for y in range(s_ts.year, e_ts.year + 1):
+    hols |= get_nyse_holidays(y)
+  bdays = pd.bdate_range(s_ts, e_ts, freq="B")
+  return pd.DatetimeIndex([d for d in bdays if d.date() not in hols])
+
+
+def compute_nyse_exit_and_hold(today_naive, next_er_naive, exit_bdays):
+  """Bilançodan exit_bdays gerçek NYSE seansı önceki çıkış gününü ve elde tutma süresini hesaplar."""
+  lookback_start = next_er_naive - pd.Timedelta(days=max(25, exit_bdays * 5))
+  pre_er_days = nyse_trading_days(
+      lookback_start, next_er_naive - pd.Timedelta(days=1)
+  )
+  if len(pre_er_days) < exit_bdays:
+    return None, -99
+  planned_exit = pre_er_days[-exit_bdays].normalize()
+  if planned_exit >= today_naive:
+    hold_days = len(nyse_trading_days(today_naive, planned_exit))
+  else:
+    hold_days = -len(nyse_trading_days(planned_exit, today_naive)) + 1
+  return planned_exit, int(hold_days)
+
+
 def normalize_ny_dates(idx):
   """DatetimeIndex'i America/New_York zaman dilimine göre normalize edip tz-naive (00:00:00) yapar."""
   dt_idx = pd.to_datetime(idx)
@@ -286,6 +403,73 @@ def normalize_ny_dates(idx):
   else:
     dt_idx = dt_idx.tz_convert("America/New_York")
   return dt_idx.tz_localize(None).normalize()
+
+
+def extract_er_time_map(raw_idx):
+  """Yahoo bilanço saatinden BMO (01:00-09:59 ET), AMC (>=16:00 ET) veya TBD bilgisini çıkarır."""
+  dt_idx = pd.to_datetime(raw_idx)
+  if dt_idx.tz is None:
+    dt_idx = dt_idx.tz_localize(
+        "America/New_York", ambiguous="NaT", nonexistent="NaT"
+    )
+  else:
+    dt_idx = dt_idx.tz_convert("America/New_York")
+  time_map = {}
+  for ts in dt_idx.dropna():
+    day_naive = ts.tz_localize(None).normalize()
+    if day_naive in time_map:
+      continue
+    hr = ts.hour
+    if 1 <= hr <= 9:
+      time_map[day_naive] = "BMO"
+    elif hr >= 16:
+      time_map[day_naive] = "AMC"
+    else:
+      time_map[day_naive] = "TBD"
+  return time_map
+
+
+def evaluate_eps_revision(tk, next_er_est):
+  """Yaklaşan bilançonun EPS tahminiyle eşleşen çeyrek satırında (0q/+1q) 30G kesinti kontrolü yapar."""
+  try:
+    trend = tk.eps_trend
+    if trend is None or trend.empty:
+      return False, np.nan
+    cand_rows = [q for q in ("0q", "+1q") if q in trend.index]
+    if not cand_rows:
+      return False, np.nan
+
+    chosen_q = None
+    if pd.notna(next_er_est):
+      best_diff = float("inf")
+      # Takvim sayfasındaki EPS tahmini aynı konsensüsün 2 ondalığa yuvarlanmış halidir
+      tol = max(0.02, 0.03 * abs(float(next_er_est)))
+      for q in cand_rows:
+        cur_val = pd.to_numeric(trend.loc[q, "current"], errors="coerce")
+        if pd.notna(cur_val):
+          diff = abs(float(cur_val) - float(next_er_est))
+          if diff <= tol and diff < best_diff:
+            best_diff = diff
+            chosen_q = q
+      # Yahoo'nun 0q/+1q satırı yaklaşan bilanço çeyreğiyle uyuşmuyorsa yanlış çeyreği denetleme
+      if chosen_q is None:
+        return False, np.nan
+    elif "0q" in trend.index:
+      chosen_q = "0q"
+    else:
+      return False, np.nan
+
+    cur_e = pd.to_numeric(trend.loc[chosen_q, "current"], errors="coerce")
+    prev_e = pd.to_numeric(trend.loc[chosen_q, "30daysAgo"], errors="coerce")
+    if pd.isna(cur_e) or pd.isna(prev_e):
+      return False, np.nan
+    cur_e, prev_e = float(cur_e), float(prev_e)
+    if abs(prev_e) >= 0.05:
+      eps_chg_pct = (cur_e - prev_e) / abs(prev_e) * 100.0
+      return eps_chg_pct <= -EPS_CUT_MIN_PCT, eps_chg_pct
+    return (cur_e - prev_e) <= -0.01, np.nan
+  except Exception:
+    return False, np.nan
 
 
 def get_distinct_past_4_quarters(ed_df, today_naive, min_gap_days=35):
@@ -524,43 +708,34 @@ def _tier_pts(x, best_max, mid_max, pts):
 
 
 def compute_setup_score_breakdown(row, analyst_mod):
-  """Returns (P1_Tech_24, P2_SecFlow_22, P3_Fund_24, Setup_Score_70).
+  """Returns (P1_Tech_32, P2_SecFlow_30, P3_Fund_8, Setup_Score_70).
 
-  v4.9: P1 and P2 re-derived from a 2016-22 backtest and validated on 2023-26
-  (research/scoring_test.py). All four inputs score "deeper dislocation = better";
-  cut-offs are frozen in-sample terciles, equal weights (4 points per tier step).
-  P3 (beats, surprise, revenue growth, target upside) is unchanged.
+  v4.11: P1 and P2 preserve the exact frozen 2016-22 tercile cut-offs and equal
+  10-point spreads (5 pts/step) validated on 2023-26 (research/scoring_test.py).
+  Unvalidated/negative-IC P3 ranking points (Rev_Growth, Beats_4Q, Avg_Surp) are
+  removed from ranking (kept strictly as Stage-2 binary gates), leaving only a
+  modest Target_Upside_% bonus (P3_Fund_8, max 8) + Analyst_Mod [-7, +3].
   """
-  # Pillar 1: Pullback depth (max 24) — less overbought + less extended prior run-up
-  rsi_pts = _tier_pts(row["RSI_14"], 38.75, 43.10, (12, 8, 4))
-  mom_pts = _tier_pts(row["Mom_6M_%"], 11.81, 22.96, (12, 8, 4))
+  # Pillar 1: Pullback depth (max 32) — less overbought + less extended prior run-up
+  rsi_pts = _tier_pts(row["RSI_14"], 38.75, 43.10, (16, 11, 6))
+  mom_pts = _tier_pts(row["Mom_6M_%"], 11.81, 22.96, (16, 11, 6))
   p1_tech = rsi_pts + mom_pts
 
-  # Pillar 2: Sector dislocation + entry state (max 22)
-  sec_pts = _tier_pts(row["SubETF_10D_%"], -4.12, -1.20, (11, 7, 3))
-  trig_pts = 11 if row["Trigger_Status"] == "Knife_Wait" else 3
+  # Pillar 2: Sector dislocation + entry state (max 30)
+  sec_pts = _tier_pts(row["SubETF_10D_%"], -4.12, -1.20, (15, 10, 5))
+  trig_pts = 15 if row["Trigger_Status"] == "Knife_Wait" else 5
   p2_secflow = sec_pts + trig_pts
 
-  beats_pts = 8 if row["Beats_4Q"] == "4/4" else 4
-  surp_pts = (
-      4
-      if row["Avg_Surp_%"] >= 10.0
-      else (3 if row["Avg_Surp_%"] >= 5.0 else 2)
-  )
-
-  rg = row["Rev_Growth_%"]
-  rev_pts = (
-      6
-      if rg >= 25.0
-      else (5 if rg >= 15.0 else (3 if rg >= 8.0 else 1))
-  )
-
+  # Pillar 3: Consensus target upside (max 8; Beats/RevGrowth stay as Stage-2 gates)
   tu = row["Target_Upside_%"]
-  pt_pts = 6 if tu >= 20.0 else (4 if tu >= 12.0 else 2)
-  p3_fund_base = beats_pts + surp_pts + rev_pts + pt_pts
+  p3_fund = (
+      8
+      if pd.notna(tu) and tu >= 20.0
+      else (5 if pd.notna(tu) and tu >= 12.0 else 2)
+  )
 
-  total_70 = min(70, max(0, p1_tech + p2_secflow + p3_fund_base + analyst_mod))
-  return p1_tech, p2_secflow, p3_fund_base, total_70
+  total_70 = min(70, max(0, p1_tech + p2_secflow + p3_fund + analyst_mod))
+  return p1_tech, p2_secflow, p3_fund, total_70
 
 
 def run_scanner(
@@ -607,8 +782,22 @@ def run_scanner(
       threads=True,
   )
 
-  # --- FAILED TICKERS SEQUENTIAL RETRY ---
-  failed_tickers = list(getattr(yf.shared, "_ERRORS", {}).keys())
+  # --- FAILED TICKERS SEQUENTIAL RETRY (public DataFrame check + fallback) ---
+  loaded_lvl0 = (
+      set(data.columns.get_level_values(0))
+      if isinstance(data.columns, pd.MultiIndex)
+      else set()
+  )
+  missing_or_empty = [
+      s
+      for s in all_symbols
+      if s not in loaded_lvl0
+      or "Close" not in data[s].columns
+      or data[s]["Close"].notna().sum() == 0
+  ]
+  failed_tickers = sorted(
+      set(missing_or_empty) | set(getattr(yf.shared, "_ERRORS", {}).keys())
+  )
   if failed_tickers:
     print(
         f"      -> {len(failed_tickers)} hisse ilk denemede düşmedi, tek tek"
@@ -687,7 +876,13 @@ def run_scanner(
 
       sma_50 = float(close.rolling(50).mean().iloc[-1])
       sma_100 = float(close.rolling(100).mean().iloc[-1])
-      sma_200 = float(close.rolling(200).mean().iloc[-1])
+      sma_200_series = close.rolling(200).mean()
+      sma_200 = float(sma_200_series.iloc[-1])
+      sma_200_prev = (
+          float(sma_200_series.iloc[-21])
+          if len(df) >= 220 and pd.notna(sma_200_series.iloc[-21])
+          else float(sma_200_series.dropna().iloc[0])
+      )
 
       ret_10d = (curr_price / float(close.iloc[-11])) - 1.0
       ret_20d = (curr_price / float(close.iloc[-21])) - 1.0
@@ -707,6 +902,7 @@ def run_scanner(
       atr_pct = (atr_14 / curr_price) * 100
       if atr_pct < 1.6:
         continue
+      pullback_atr = (high_20d - curr_price) / atr_14 if atr_14 > 0 else 0.0
 
       delta = close.diff()
       gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
@@ -727,10 +923,12 @@ def run_scanner(
       )
       if not (
           (curr_price > sma_200)
+          and (sma_200 > sma_200_prev)
           and (-10.0 <= vs_50 <= 4.0)
           and in_pullback
           and (rsi_14 <= max_rsi)
           and (upside_to_high >= 6.0)
+          and (pullback_atr >= MIN_PULLBACK_ATR)
       ):
         continue
 
@@ -793,8 +991,10 @@ def run_scanner(
 
       hard_stop = round(curr_price - (STOP_ATR_MULT * atr_14), 2)
       risk_pct = round(((curr_price - hard_stop) / curr_price) * 100, 2)
-      # Hesabın %1'ini riske ederken pozisyonun hesap içindeki payı (geniş stop -> küçük pozisyon)
-      pos_pct_1r = round(100.0 / risk_pct, 1) if risk_pct > 0 else 0.0
+      # Hesabın %1'ini riske ederken pozisyonun hesap içindeki payı (üst sınır: %25)
+      pos_pct_1r = (
+          min(POS_MAX_PCT, round(100.0 / risk_pct, 1)) if risk_pct > 0 else 0.0
+      )
 
       info = universe[t]
       sub_etf = info["Sub_ETF"]
@@ -805,6 +1005,7 @@ def run_scanner(
           "Sub_ETF": sub_etf,
           "Price": round(curr_price, 2),
           "ATR_%": round(atr_pct, 1),
+          "Pullback_ATR": round(pullback_atr, 2),
           "10D_Ret_%": round(ret_10d * 100, 2),
           "SubETF_10D_%": round(sub_10d * 100, 2),
           "Vs_SubETF_10D_%": round((ret_10d - sub_10d) * 100, 2),
@@ -877,6 +1078,7 @@ def run_scanner(
         continue
 
       ed = ed.copy()
+      er_time_map = extract_er_time_map(ed.index)
       ed.index = normalize_ny_dates(ed.index)
 
       future_er = ed[ed.index >= today_naive].sort_index(ascending=True)
@@ -887,27 +1089,33 @@ def run_scanner(
         continue
       next_er = future_er.index[0]
       next_er_str = next_er.strftime("%Y-%m-%d")
+      er_time = er_time_map.get(next_er, "TBD")
+      next_er_est = pd.to_numeric(
+          future_er.iloc[0].get("EPS Estimate", np.nan), errors="coerce"
+      )
 
-      # Sadece hafta sonlarını düşen standart iş günü hesabı (Bilançodan N iş günü önce çıkış: T-N)
-      planned_exit_bday = pd.bdate_range(
-          end=next_er, periods=EXIT_BDAYS_BEFORE_ER + 1, freq="B"
-      )[
-          0
-      ].normalize()
+      # Gerçek NYSE işlem takvimine göre T-N çıkış ve elde tutma süresi (resmi tatiller düşülür)
+      planned_exit_bday, hold_trading_days = compute_nyse_exit_and_hold(
+          today_naive, next_er, EXIT_BDAYS_BEFORE_ER
+      )
+      if planned_exit_bday is None:
+        drop_stats["er_window"] += 1
+        er_debug_notes.append(f"{t}(ER:{next_er_str},NoExitSession)")
+        reject(row, "ER_Window", Earnings_Date=next_er_str, Hold_Days=hold_trading_days)
+        continue
       exit_str = planned_exit_bday.strftime("%Y-%m-%d")
 
-      # Çıkış günü kapanışına kadar elde tutulan toplam işlem günü (bugün/giriş günü dahil +1)
-      hold_trading_days = int(np.busday_count(today_str, exit_str)) + 1
       if not (4 <= hold_trading_days <= 21):
         drop_stats["er_window"] += 1
         er_debug_notes.append(f"{t}(ER:{next_er_str},Hold:{hold_trading_days}d)")
-        reject(row, "ER_Window", Earnings_Date=next_er_str, Hold_Days=hold_trading_days)
+        reject(row, "ER_Window", Earnings_Date=next_er_str, ER_Time=er_time,
+               Hold_Days=hold_trading_days)
         continue
 
       # En az 35 gün aralıklı gerçek son 4 çeyreği seç (Duplicate date korumalı)
       last_4 = get_distinct_past_4_quarters(ed, today_naive, min_gap_days=35)
-      win_info = {"Earnings_Date": next_er_str, "Exit_Date": exit_str,
-                  "Hold_Days": hold_trading_days}
+      win_info = {"Earnings_Date": next_er_str, "ER_Time": er_time,
+                  "Exit_Date": exit_str, "Hold_Days": hold_trading_days}
       if len(last_4) < 4:
         drop_stats["beats_surp"] += 1
         reject(row, "Beats_LessThan4Q", **win_info)
@@ -923,22 +1131,8 @@ def run_scanner(
       # AŞAMA 2B: Derin temel veri & analist revizyon kontrolü
       time.sleep(0.15)
 
-      # v4.10: kesinti ancak anlamlıysa (>= %1 göreli) eler; eski kural %0.1'lik
-      # yuvarlama düzeltmelerini bile kesinti sayıyordu (canlı kontrol: 7 elemenin 5'i < %1)
-      eps_cut, eps_chg_pct = False, np.nan
-      try:
-        trend = tk.eps_trend
-        if trend is not None and not trend.empty and "0q" in trend.index:
-          cur_e = float(trend.loc["0q", "current"])
-          prev_e = float(trend.loc["0q", "30daysAgo"])
-          if pd.notna(cur_e) and pd.notna(prev_e):
-            if abs(prev_e) >= 0.05:
-              eps_chg_pct = (cur_e - prev_e) / abs(prev_e) * 100
-              eps_cut = eps_chg_pct <= -EPS_CUT_MIN_PCT
-            else:  # ~0 EPS: yüzde anlamsız, 1 sentlik mutlak kesinti kullan
-              eps_cut = (cur_e - prev_e) <= -0.01
-      except Exception:
-        pass
+      # v4.11: yaklaşan bilançonun EPS tahminiyle eşleşen çeyrek satırı (0q/+1q) denetlenir
+      eps_cut, eps_chg_pct = evaluate_eps_revision(tk, next_er_est)
       win_info.update(Beats_4Q=f"{beats}/4", Avg_Surp_pct=avg_surp,
                       EPS_0q_Chg_pct=round(eps_chg_pct, 2) if pd.notna(eps_chg_pct) else np.nan)
       if eps_cut:
@@ -975,6 +1169,7 @@ def run_scanner(
       row["Target_Upside_%"] = target_upside
       row["Analyst_21D"] = analyst_note
       row["Earnings_Date"] = next_er_str
+      row["ER_Time"] = er_time
       row["Hold_Days"] = hold_trading_days
       row["Exit_Date"] = exit_str
       if bw_overlap:
@@ -987,9 +1182,9 @@ def run_scanner(
       row["Avg_Surp_%"] = avg_surp
 
       p1, p2, p3, total_70 = compute_setup_score_breakdown(row, analyst_mod)
-      row["P1_Tech_24"] = p1
-      row["P2_SecFlow_22"] = p2
-      row["P3_Fund_24"] = p3
+      row["P1_Tech_32"] = p1
+      row["P2_SecFlow_30"] = p2
+      row["P3_Fund_8"] = p3
       row["Analyst_Mod"] = analyst_mod
       row["Setup_Score_70"] = total_70
 
@@ -1033,6 +1228,7 @@ def run_scanner(
         "RSI_14",
         "Inst_Footprint",
         "Trigger_Status",
+        "ER_Time",
         "Hold_Days",
         "Exit_Date",
         "BW_Overlap",
@@ -1058,12 +1254,16 @@ def run_scanner(
 if __name__ == "__main__":
   run_scanner()
 
-# scanner v4.10 - Latest:
-#   - EPS-cut filter: a stock is rejected only for a >= 1% cut in this quarter's EPS
-#     estimate over 30 days (EPS_CUT_MIN_PCT), or >= 1 cent when the estimate is ~0.
-#     The old rule rejected stocks on rounding-level revisions.
-#   - New rejects_v4_10_<date>.csv: every stage-2 rejection with its reason and values.
-#   - Filter breakdown splits Growth/Target drops into "data missing" vs "failed threshold".
-#   - New column EPS_0q_Chg_% (30-day change of the current-quarter EPS estimate).
-#   - Analyst_Mod, target upside and revenue growth were backtested point-in-time and
-#     left unchanged (no harm found). Earlier version notes: see git history.
+# scanner v4.11 - Latest:
+#   - Exit timing & NYSE calendar: default exit moved from T-3 to T-2 real NYSE trading
+#     sessions before Earnings_Date (captures peak T-2 drift; skips official NYSE holidays).
+#     Also extracts ER_Time (BMO / AMC / TBD) from Yahoo's timestamp.
+#   - Stage-1 trend & volatility floor: requires a rising 200-SMA (SMA200 > SMA200_20d_ago)
+#     and a volatility-adjusted pullback floor ((20D_High - Close) >= 2.0 * ATR14).
+#   - De-noised Setup_Score_70: Beats_4Q, Avg_Surp_% and Rev_Growth_% stay strictly as
+#     Stage-2 binary gates and carry 0 ranking points; P1_Tech_32 (16/11/6 x2) +
+#     P2_SecFlow_30 (15/10/5 + 15/5) + P3_Fund_8 (Target_Upside 8/5/2) + Analyst_Mod.
+#   - Matched-quarter EPS-cut check: matches next_er's EPS estimate against 0q/+1q in
+#     eps_trend so staggered fiscal calendars are never audited on the wrong quarter.
+#   - Risk & robustness: caps Pos_%_per_1%_Risk at 25.0%, replaces private yf.shared._ERRORS
+#     dependency with public DataFrame checks, and supports TICKER[,SUB_ETF] in custom_tickers.txt.

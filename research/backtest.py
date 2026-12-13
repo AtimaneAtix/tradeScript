@@ -55,13 +55,14 @@ def bars_of(px, t):
 
 
 # ------------------------------------------------------------------ indicators (= scanner)
-def indicators(b, high_window=20):
+def indicators(b, high_window=20, v411_tech=True):
   c, o, h, l, v = b["Close"], b["Open"], b["High"], b["Low"], b["Volume"]
   d = pd.DataFrame(index=b.index)
   d["Close"], d["Open"], d["High"], d["Low"] = c, o, h, l
   d["sma50"] = c.rolling(50).mean()
   d["sma100"] = c.rolling(100).mean()
   d["sma200"] = c.rolling(200).mean()
+  d["sma200_up"] = d["sma200"] > d["sma200"].shift(20)
   d["ret10"] = c / c.shift(10) - 1
   d["ret20"] = c / c.shift(20) - 1
   d["mom126"] = (c.shift(21) / c.shift(126) - 1) * 100  # = scanner Mom_6M_%
@@ -71,6 +72,7 @@ def indicators(b, high_window=20):
   tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
   d["atr"] = tr.rolling(14).mean()
   d["atr_pct"] = d["atr"] / c * 100
+  d["pullback_atr"] = np.where(d["atr"] > 0, (d["high20"] - c) / d["atr"], 0.0)
   delta = c.diff()
   gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
   loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean().replace(0, 1e-10)
@@ -100,9 +102,13 @@ def indicators(b, high_window=20):
                            "Knife_Wait")
   in_pb = (d["ret20"].between(-0.22, -0.04) | d["ret10"].between(-0.22, -0.04)
            | (d["prev_ret10"].between(-0.22, -0.06) & (d["ret10"] <= -0.02)))
-  d["tech_pass"] = ((c > d["sma200"]) & d["vs50"].between(-10, 4) & in_pb
-                    & (d["rsi"] <= 48) & (d["upside"] >= 6) & (d["atr_pct"] >= 1.6)
-                    & d["sma200"].notna())
+  base_pass = ((c > d["sma200"]) & d["vs50"].between(-10, 4) & in_pb
+               & (d["rsi"] <= 48) & (d["upside"] >= 6) & (d["atr_pct"] >= 1.6)
+               & d["sma200"].notna())
+  if v411_tech:
+    d["tech_pass"] = base_pass & d["sma200_up"] & (d["pullback_atr"] >= S.MIN_PULLBACK_ATR)
+  else:
+    d["tech_pass"] = base_pass
   return d
 
 
@@ -120,8 +126,8 @@ def market_context(px):
 
 
 # ------------------------------------------------------------------------ signals
-def build_signals(u, px, earn, high_window=20, exit_k=3, require_window=True,
-                  require_beats=True):
+def build_signals(u, px, earn, high_window=20, exit_k=2, require_window=True,
+                  require_beats=True, v411_tech=True):
   """One row per (ticker, signal bar) passing the technical filter (+ ER window/beats)."""
   mkt = market_context(px)
   etf_r10 = {}
@@ -134,7 +140,7 @@ def build_signals(u, px, earn, high_window=20, exit_k=3, require_window=True,
     b = bars_of(px, t)
     if b is None or len(b) < 260:
       continue
-    d = indicators(b, high_window)
+    d = indicators(b, high_window, v411_tech=v411_tech)
     idx = d.index
     cand = np.where(d["tech_pass"].values)[0]
     cand = cand[(cand + 1 < len(idx))]
@@ -159,7 +165,7 @@ def build_signals(u, px, earn, high_window=20, exit_k=3, require_window=True,
         er_pos = idx.searchsorted(er)
         exit_pos = er_pos - exit_k
         hold = exit_pos - (i + 1) + 1
-        row.update(ER=er, exit_pos=exit_pos, Hold=hold)
+        row.update(ER=er, exit_pos=exit_pos, Hold=hold, base_exit_k=exit_k)
       else:
         row.update(ER=pd.NaT, exit_pos=-1, Hold=-99)
       in_window = 4 <= row["Hold"] <= 21 and row["exit_pos"] < len(idx)
@@ -200,8 +206,8 @@ def build_signals(u, px, earn, high_window=20, exit_k=3, require_window=True,
           Vs50=r["vs50"], Vs100=r["vs100"], Upside=r["upside"], High20=r["high20"],
           Ret10=r["ret10"] * 100, Sub10=sub10 * 100, VolRatio=r["vol_ratio"],
           CMF=r["cmf10"], Footprint=r["footprint"], Trigger=r["trigger"],
-          Beats=beats, AvgSurp=surp, P1=p1, P2=p2, P3_part=p3 - 3,  # minus fixed rev/pt pts
-          Score_part=p1 + p2 + p3 - 3,
+          Beats=beats, AvgSurp=surp, P1=p1, P2=p2, P3_part=p3 - 2,  # minus fixed low pt_pts
+          Score_part=p1 + p2 + p3 - 2,
           Regime=g["regime"] if g is not None else "NA",
           VIX=g["vix"] if g is not None else np.nan,
       )
@@ -236,7 +242,7 @@ def simulate(o, h, l, c, entry_pos, exit_pos, stop, target, atr=None, trail_atr=
 
 
 def make_trades(sig, px, mkt, stop_atr=1.5, use_target=True, entry_mode="immediate",
-                one_per_cycle=True, exit_k=3, regime_skip=(), target_frac=0.75,
+                one_per_cycle=True, exit_k=None, regime_skip=(), target_frac=0.75,
                 trail_atr=None, be_r=None, sizing_atr=None):
   """Turn signal rows into trades with the scanner's trade plan (or a variant)."""
   out = []
@@ -253,7 +259,9 @@ def make_trades(sig, px, mkt, stop_atr=1.5, use_target=True, entry_mode="immedia
                   b["Close"].values)
     idx, o, h, l, c = cache[t]
     i = int(r["i"])
-    exit_pos = int(r["exit_pos"]) + (3 - exit_k)
+    base_k = int(r["base_exit_k"]) if "base_exit_k" in r and pd.notna(r["base_exit_k"]) else 3
+    eff_k = base_k if exit_k is None else exit_k
+    exit_pos = int(r["exit_pos"]) + (base_k - eff_k)
     if exit_pos >= len(idx):
       continue
     if one_per_cycle and (t, r["ER"]) in busy_until:
@@ -340,7 +348,7 @@ def parity():
         continue
       b1y = b[b.index > D - pd.DateOffset(years=1)]
       b1y = b1y[b1y.index < D]  # scanner ran pre-market on D: last bar = D-1
-      d = indicators(b1y, high_window=21).iloc[-1]
+      d = indicators(b1y, high_window=21, v411_tech=False).iloc[-1]
       res.append({
           "file": D.date(), "T": r["Ticker"],
           "dPrice%": round((d["Close"] / r["Price"] - 1) * 100, 2),
