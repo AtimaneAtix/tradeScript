@@ -377,6 +377,39 @@ def nyse_trading_days(start_ts, end_ts):
   return pd.DatetimeIndex([d for d in bdays if d.date() not in hols])
 
 
+def last_completed_session(now_ny):
+  """Kapanışı kesinleşmiş son NYSE seansı: 16:00 ET'den önce önceki işlem günü, sonra bugün."""
+  today = now_ny.tz_localize(None).normalize()
+  days = nyse_trading_days(today - pd.Timedelta(days=10), today)
+  if days[-1] == today and now_ny.hour < 16:
+    days = days[:-1]
+  return days[-1]
+
+
+def find_stale_bar(idx, expected):
+  """Beklenen seansın barı varsa None, yoksa hesapta kullanılan son barın tarihini döndürür."""
+  dates = pd.DatetimeIndex(idx)
+  if dates.tz is not None:
+    dates = dates.tz_localize(None)
+  dates = dates.normalize()
+  return None if expected in dates else dates[-1]
+
+
+def print_stale_warning(stale, n_checked, expected):
+  """Yahoo son kapanışı eksik gönderdiyse terminalde uyarır (tarama durmaz, CSV yine yazılır)."""
+  if not stale:
+    return
+  syms = sorted(stale)
+  print(
+      f"\n[!] STALE DATA: {len(syms)}/{n_checked} symbols are missing the expected"
+      f" {expected:%Y-%m-%d} close (last bar used:"
+      f" {max(stale.values()):%Y-%m-%d}). Symbols: {', '.join(syms[:10])}"
+      + (" ..." if len(syms) > 10 else "")
+      + "\n    Price, RSI, stop and score may belong to an older session. Yahoo may be"
+      " late updating its data: run the scanner again in 30-60 min."
+  )
+
+
 def compute_nyse_exit_and_hold(today_naive, next_er_naive, exit_bdays):
   """Bilançodan exit_bdays gerçek NYSE seansı önceki çıkış gününü ve elde tutma süresini hesaplar."""
   lookback_start = next_er_naive - pd.Timedelta(days=max(25, exit_bdays * 5))
@@ -841,12 +874,21 @@ def run_scanner(
   market_regime, vix_val = get_market_regime(data)
   print(f"      Macro Market Regime: {market_regime} (^VIX: {vix_val:.1f})")
 
+  # Veri tazeliği: her sembolde kapanmış son NYSE seansının barı var mı?
+  expected_session = last_completed_session(now_ny)
+  stale = {}  # sembol -> hesapta kullanılan son barın tarihi
+  n_checked = 0
+
   etf_10d_ret = {}
   for etf in all_etfs:
     try:
       # Hisse tarafındaki pre-market boş mum temizliğinin aynısı (10G getiriler aynı güne bitsin)
       c = drop_phantom_bar(data[etf].dropna(subset=["Close"]))["Close"]
       etf_10d_ret[etf] = (float(c.iloc[-1]) / float(c.iloc[-11])) - 1.0
+      n_checked += 1
+      last_bar = find_stale_bar(c.index, expected_session)
+      if last_bar is not None:
+        stale[etf] = last_bar
     except Exception:
       etf_10d_ret[etf] = 0.0
 
@@ -863,6 +905,11 @@ def run_scanner(
 
       if float(df["Volume"].iloc[-1]) == 0 and len(df) > 201:
         df = df.iloc[:-1]
+
+      n_checked += 1
+      last_bar = find_stale_bar(df.index, expected_session)
+      if last_bar is not None:
+        stale[t] = last_bar
 
       close, open_p, high, low, vol = (
           df["Close"],
@@ -1032,6 +1079,7 @@ def run_scanner(
         f" atlandı: {', '.join(tech_errors[:15])}"
         + (" ..." if len(tech_errors) > 15 else "")
     )
+  print_stale_warning(stale, n_checked, expected_session)
   print(
       f"[2/3] {len(pullbacks)} passed technicals. Auditing Earnings, Revenue"
       " Growth, Bellwethers & 21D Analyst Actions..."
@@ -1056,7 +1104,19 @@ def run_scanner(
   er_debug_notes = []
   rejects = []  # v4.10: her elenen aday sebebi ve değerleriyle loglanır (ileri takip için)
 
+  def data_warning(row_):
+    """CSV notu: hissenin veya sektör ETF'inin son kapanışı eksikse {'Data_Warning': ...}."""
+    old = [s for s in (row_["Ticker"], row_["Sub_ETF"]) if s in stale]
+    if not old:
+      return {}
+    used = " ".join(f"{s}={stale[s]:%Y-%m-%d}" for s in old)
+    return {"Data_Warning": (
+        f"STALE DATA: expected {expected_session:%Y-%m-%d} close; last bar used"
+        f" {used}; rerun later"
+    )}
+
   def reject(row_, reason, **vals):
+    vals.update(data_warning(row_))
     rejects.append({
         "Ticker": row_["Ticker"], "Reason": reason, "Price": row_["Price"],
         "RSI_14": row_["RSI_14"], "Trigger_Status": row_["Trigger_Status"],
@@ -1187,6 +1247,7 @@ def run_scanner(
       row["P3_Fund_8"] = p3
       row["Analyst_Mod"] = analyst_mod
       row["Setup_Score_70"] = total_70
+      row.update(data_warning(row))
 
       candidates.append(row)
     except Exception as e:
@@ -1249,12 +1310,15 @@ def run_scanner(
         f"\nNo candidates passed the {SCANNER_VERSION} filters today (Macro"
         f" Regime: {market_regime})."
     )
+  print_stale_warning(stale, n_checked, expected_session)
 
 
 if __name__ == "__main__":
   run_scanner()
 
 # scanner v4.11 - Latest:
+#   - Data freshness check: warns in the terminal and adds a Data_Warning column to the CSVs
+#     when Yahoo has not delivered the last completed NYSE session (scan is not stopped).
 #   - Exit timing & NYSE calendar: default exit moved from T-3 to T-2 real NYSE trading
 #     sessions before Earnings_Date (captures peak T-2 drift; skips official NYSE holidays).
 #     Also extracts ER_Time (BMO / AMC / TBD) from Yahoo's timestamp.
